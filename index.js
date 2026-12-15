@@ -1,5 +1,5 @@
 var util = require('util');
-var mongo = require('mongodb')
+var MongoClient = require('mongodb').MongoClient;
 var Base = require('db-migrate-base');
 var Promise = require('bluebird');
 var log;
@@ -283,93 +283,84 @@ var MongodbDriver = Base.extend({
       return Promise.resolve().nodeify(callback);
     }
 
-    return new Promise(function(resolve, reject) {
-      var prCB = function(err, data) {
-        return (err ? reject(err) : resolve(data));
-      };
+    var self = this;
+    var client;
 
-      const defaultDatabase = this.defaultDatabase;
-
-      // Get a connection to mongo
-      mongo.connect(this.connectionString, {
-        useNewUrlParser: true,
-      }, function(err, conn) {
-
-        if(err) {
-          return prCB(err);
-        }
-
-        // Callback function to return mongo records
-        var callbackFunction = function(err, data) {
-
-          if(err) {
-            prCB(err);
+    function runCommand(db, command, collection, options, sort) {
+      switch (command) {
+        case 'find':
+          if (sort) {
+            return db.collection(collection).find(options.query).sort(sort).toArray();
           }
+          return db.collection(collection).find(options).toArray();
+        case 'insert':
+          if (util.isArray(options)) {
+            return db.collection(collection).insertMany(options, {});
+          }
+          return db.collection(collection).insertOne(options, {});
+        case 'remove':
+          if (util.isArray(options)) {
+            return db.collection(collection).deleteMany(options);
+          }
+          return db.collection(collection).deleteOne(options);
+        case 'renameCollection':
+          return db.collection(collection).rename(options.newCollection);
+        case 'createIndex':
+          return db.collection(collection).createIndex(options.columns, {
+            name: options.indexName,
+            unique: options.unique
+          });
+        case 'dropIndex':
+          return db.collection(collection).dropIndex(options.indexName);
+        case 'indexInformation':
+          return db.collection(collection).indexInformation();
+        case 'createCollection':
+          return db.createCollection(collection);
+        case 'dropCollection':
+          return db.dropCollection(collection);
+        case 'dropDatabase':
+          return db.dropDatabase();
+        case 'collections':
+          return db.collections();
+        case 'update':
+          return db.collection(collection).updateOne(options.query, options.update, options.options);
+        case 'updateMany':
+          return db.collection(collection).updateMany(options.query, options.update, options.options);
+        case 'getDbInstance':
+          return db;
+        default:
+          if (typeof db[command] !== 'function') {
+            return Promise.reject(new Error('Unknown command: ' + command));
+          }
+          return Promise.resolve(db[command](collection));
+      }
+    }
 
-          prCB(null, data);
-          conn.close();
-        };
-
-       const db = conn.db(defaultDatabase);
-
-        // Depending on the command, we need to use different mongo methods
-        switch(command) {
-          case 'find':
-
-            if(sort) {
-              db.collection(collection)[command](options.query).sort(sort).toArray(callbackFunction);
-            }
-            else {
-              db.collection(collection)[command](options).toArray(callbackFunction);
-            }
-            break;
-          case 'renameCollection':
-            db[command](collection, options.newCollection, callbackFunction);
-            break;
-          case 'createIndex':
-            db[command](collection, options.columns, {name: options.indexName, unique: options.unique}, callbackFunction);
-            break;
-          case 'dropIndex':
-            db.collection(collection)[command](options.indexName, callbackFunction);
-            break;
-          case 'insert':
-            // options is the records to insert in this case
-            if(util.isArray(options))
-              db.collection(collection).insertMany(options, {}, callbackFunction);
-            else
-              db.collection(collection).insertOne(options, {}, callbackFunction);
-            break;
-          case 'remove':
-            // options is the records to insert in this case
-            if(util.isArray(options))
-              db.collection(collection).deleteMany(options, callbackFunction);
-            else
-              db.collection(collection).deleteOne(options, callbackFunction);
-            break;
-          case 'collections':
-            db.collections(callbackFunction);
-            break;
-          case 'indexInformation':
-            db.indexInformation(collection, callbackFunction);
-            break;
-          case 'dropDatabase':
-            db.dropDatabase(callbackFunction);
-            break;
-          case 'update':
-            db.collection(collection)[command](options.query, options.update, options.options, callbackFunction);
-            break;
-          case 'updateMany':
-            db.collection(collection)[command](options.query, options.update, options.options, callbackFunction);
-            break;
-          case 'getDbInstance':
-            prCB(null, db); // When the user wants to get the DB instance we need to return the promise callback, so the DB connection is not automatically closed
-            break;
-          default:
-            db[command](collection, callbackFunction);
-            break;
-        }
-      });
-    }.bind(this)).nodeify(callback);
+    return Promise.resolve()
+      .then(function () {
+        return MongoClient.connect(self.connectionString);
+      })
+      .then(function (connected) {
+        client = connected;
+        return Promise.try(function () {
+          var db = client.db(self.defaultDatabase);
+          return runCommand(db, command, collection, options, sort);
+        }).then(
+          function (result) { return { ok: true, result: result }; },
+          function (err) { return { ok: false, error: err }; }
+        );
+      })
+      .then(function (settled) {
+        var skipClose = settled.ok && command === 'getDbInstance';
+        var afterClose = skipClose
+          ? Promise.resolve()
+          : client.close().then(function () {}, function () {});
+        return afterClose.then(function () {
+          if (!settled.ok) throw settled.error;
+          return settled.result;
+        });
+      })
+      .nodeify(callback);
   },
 
   _makeParamArgs: function(args) {
